@@ -1,0 +1,1415 @@
+From 8e725368700a68ef73b5b0d6121eb9fb20b4ef18 Mon Sep 17 00:00:00 2001
+From: Satoru Takeuchi <satoru.takeuchi@gmail.com>
+Date: Sat, 5 Dec 2026 13:23:21 +0900
+Subject: [PATCH] implement rados backend
+
+Signed-off-by: Satoru Takeuchi <satoru.takeuchi@gmail.com>
+---
+ contrib/rados/Makefile            |  21 +
+ contrib/rados/db_rados.c          | 903 ++++++++++++++++++++++++++++++
+ contrib/rados/db_rados.h          |  29 +
+ contrib/rados/micro-ceph.sh       |  84 +++
+ contrib/rados/osd-failure-test.sh | 103 ++++
+ contrib/rados/test_rados.c        |  77 +++
+ src/common/os_method.c            |  12 +
+ src/dbinc/globals.h               |   1 +
+ src/dbinc_auto/ext_def.in         |   1 +
+ src/dbinc_auto/ext_prot.in        |   1 +
+ src/env/env_globals.c             |   3 +-
+ src/os/os_fid.c                   |  14 +-
+ src/os/os_rw.c                    |  21 +-
+ 13 files changed, 1254 insertions(+), 16 deletions(-)
+ create mode 100644 contrib/rados/Makefile
+ create mode 100644 contrib/rados/db_rados.c
+ create mode 100644 contrib/rados/db_rados.h
+ create mode 100755 contrib/rados/micro-ceph.sh
+ create mode 100755 contrib/rados/osd-failure-test.sh
+ create mode 100644 contrib/rados/test_rados.c
+
+diff --git a/contrib/rados/Makefile b/contrib/rados/Makefile
+new file mode 100644
+index 000000000..6ba02bedf
+--- /dev/null
++++ b/contrib/rados/Makefile
+@@ -0,0 +1,21 @@
++BUILD	?= ../../build_unix
++CC	?= gcc
++CFLAGS	?= -std=gnu99 -O2 -g -Wall -Wextra -Wno-unused-parameter
++CPPFLAGS += -I$(BUILD)
++LIBDB	?= $(BUILD)/.libs/libdb-2026.0.a
++LDLIBS	= -lrados -lpthread
++
++all: libdb_rados.a test_rados
++
++libdb_rados.a: db_rados.o
++	$(AR) rcs $@ $^
++
++db_rados.o: db_rados.c db_rados.h
++
++test_rados: test_rados.c db_rados.o
++	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ test_rados.c db_rados.o $(LIBDB) $(LDLIBS)
++
++clean:
++	rm -f *.o *.a test_rados
++
++.PHONY: all clean
+diff --git a/contrib/rados/db_rados.c b/contrib/rados/db_rados.c
+new file mode 100644
+index 000000000..f6366dee9
+--- /dev/null
++++ b/contrib/rados/db_rados.c
+@@ -0,0 +1,903 @@
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/random.h>
++#include <sys/types.h>
++
++#include <db.h>
++#include "db_rados.h"
++
++#define	DEFAULT_CHUNK	(4u * 1024 * 1024)
++#define	LOCK_NAME	"db_rados"
++#define	MAX_PATH	4096
++#define	MAX_OID		512
++#define	OMAP_PAGE	512
++
++struct rinode {
++	uint64_t id;
++	uint64_t size;
++	int refs;
++	int unlinked;		/* BDB unlinks temporary files while open. */
++	pthread_mutex_t mu;
++	struct rinode *next;
++};
++
++struct rfd {
++	struct rinode *ino;
++	off_t pos;
++};
++
++static struct {
++	int ready;
++	rados_ioctx_t io;
++	char pfx[MAX_OID / 2];
++	char dirobj[MAX_OID];
++	uint32_t chunk;
++	char cookie[17];
++
++	pthread_mutex_t mu;
++	struct rfd **fds;
++	int nfds;
++	struct rinode *inodes;
++} G = { .mu = PTHREAD_MUTEX_INITIALIZER };
++
++/* BDB may spell one file several ways ("a//b", "./a/b"); key it once. */
++static int
++path_key(const char *in, char *out)
++{
++	const char *p = in, *s;
++	size_t o = 0, n;
++
++	while (*p != '\0') {
++		while (*p == '/')
++			++p;
++		if (*p == '\0')
++			break;
++		for (s = p; *p != '\0' && *p != '/'; ++p)
++			;
++		n = (size_t)(p - s);
++		if (n == 1 && s[0] == '.')
++			continue;
++		if (n == 2 && s[0] == '.' && s[1] == '.') {
++			while (o > 0 && out[o - 1] != '/')
++				--o;
++			if (o > 0)
++				--o;
++			continue;
++		}
++		if (o + 1 + n + 1 > MAX_PATH)
++			return (ENAMETOOLONG);
++		out[o++] = '/';
++		memcpy(out + o, s, n);
++		o += n;
++	}
++	out[o] = '\0';
++	return (0);
++}
++
++static void
++inode_oid(uint64_t id, char *oid)
++{
++	snprintf(oid, MAX_OID, "%s.i.%016llx", G.pfx, (unsigned long long)id);
++}
++
++static void
++chunk_oid(uint64_t id, uint64_t idx, char *oid)
++{
++	snprintf(oid, MAX_OID, "%s.d.%016llx.%016llx",
++	    G.pfx, (unsigned long long)id, (unsigned long long)idx);
++}
++
++static void
++put_le64(char *b, uint64_t v)
++{
++	int i;
++
++	for (i = 0; i < 8; ++i)
++		b[i] = (char)(v >> (8 * i));
++}
++
++static uint64_t
++get_le64(const char *b)
++{
++	uint64_t v = 0;
++	int i;
++
++	for (i = 0; i < 8; ++i)
++		v |= (uint64_t)(unsigned char)b[i] << (8 * i);
++	return (v);
++}
++
++static int
++ns_get(const char *key, uint64_t *idp)
++{
++	rados_read_op_t op;
++	rados_omap_iter_t it;
++	char *k, *v;
++	size_t klen = strlen(key), kl, vl;
++	int prval = 0, ret, found = 0;
++
++	if (key[0] == '\0')
++		return (ENOENT);
++	op = rados_create_read_op();
++	rados_read_op_omap_get_vals_by_keys2(op,
++	    (const char *const *)&key, 1, &klen, &it, &prval);
++	ret = rados_read_op_operate(op, G.io, G.dirobj, 0);
++	if (ret == 0 && prval < 0)
++		ret = prval;
++	if (ret == 0) {
++		if (rados_omap_get_next2(it, &k, &v, &kl, &vl) == 0 &&
++		    k != NULL && vl == 8) {
++			*idp = get_le64(v);
++			found = 1;
++		}
++		rados_omap_get_end(it);
++	}
++	rados_release_read_op(op);
++	if (ret < 0)
++		return (-ret);
++	return (found ? 0 : ENOENT);
++}
++
++/* One operation, so rename is atomic: RADOS cannot rename objects. */
++static int
++ns_update(const char *rm_key, const char *set_key, uint64_t id)
++{
++	rados_write_op_t op;
++	size_t klen, vlen = 8;
++	char v[8];
++	const char *vp = v;
++	int ret;
++
++	op = rados_create_write_op();
++	if (rm_key != NULL) {
++		klen = strlen(rm_key);
++		rados_write_op_omap_rm_keys2(op,
++		    (const char *const *)&rm_key, &klen, 1);
++	}
++	if (set_key != NULL) {
++		klen = strlen(set_key);
++		put_le64(v, id);
++		rados_write_op_omap_set2(op, (const char *const *)&set_key,
++		    &vp, &klen, &vlen, 1);
++	}
++	ret = rados_write_op_operate2(op, G.io, G.dirobj, NULL, 0);
++	rados_release_write_op(op);
++	return (ret < 0 ? -ret : 0);
++}
++
++static int
++size_get(uint64_t id, uint64_t *sizep)
++{
++	char oid[MAX_OID], b[8];
++	int ret;
++
++	inode_oid(id, oid);
++	if ((ret = rados_getxattr(G.io, oid, "size", b, sizeof(b))) < 0)
++		return (-ret);
++	if (ret != 8)
++		return (EIO);
++	*sizep = get_le64(b);
++	return (0);
++}
++
++static int
++size_set(uint64_t id, uint64_t size)
++{
++	char oid[MAX_OID], b[8];
++	int ret;
++
++	inode_oid(id, oid);
++	put_le64(b, size);
++	ret = rados_setxattr(G.io, oid, "size", b, sizeof(b));
++	return (ret < 0 ? -ret : 0);
++}
++
++static int
++inode_create(uint64_t *idp)
++{
++	rados_write_op_t op;
++	char oid[MAX_OID], b[8];
++	uint64_t id;
++	int ret;
++
++	put_le64(b, 0);
++	do {
++		if (getrandom(&id, sizeof(id), 0) != sizeof(id))
++			return (EIO);
++		inode_oid(id, oid);
++		op = rados_create_write_op();
++		rados_write_op_create(op, LIBRADOS_CREATE_EXCLUSIVE, NULL);
++		rados_write_op_setxattr(op, "size", b, sizeof(b));
++		ret = rados_write_op_operate2(op, G.io, oid, NULL, 0);
++		rados_release_write_op(op);
++	} while (ret == -EEXIST);
++	if (ret < 0)
++		return (-ret);
++	*idp = id;
++	return (0);
++}
++
++static int
++chunks_trim(uint64_t id, uint64_t old_size, uint64_t len)
++{
++	char oid[MAX_OID];
++	uint64_t idx;
++	int ret;
++
++	if (len >= old_size)
++		return (0);
++	for (idx = (len + G.chunk - 1) / G.chunk;
++	    idx <= (old_size - 1) / G.chunk; ++idx) {
++		chunk_oid(id, idx, oid);
++		ret = rados_remove(G.io, oid);
++		if (ret < 0 && ret != -ENOENT)
++			return (-ret);
++	}
++	if (len % G.chunk != 0) {
++		chunk_oid(id, len / G.chunk, oid);
++		ret = rados_trunc(G.io, oid, len % G.chunk);
++		if (ret < 0 && ret != -ENOENT)
++			return (-ret);
++	}
++	return (0);
++}
++
++static int
++inode_destroy(uint64_t id)
++{
++	char oid[MAX_OID];
++	uint64_t size;
++	int ret;
++
++	if ((ret = size_get(id, &size)) != 0)
++		return (ret == ENOENT ? 0 : ret);
++	if ((ret = chunks_trim(id, size, 0)) != 0)
++		return (ret);
++	inode_oid(id, oid);
++	ret = rados_remove(G.io, oid);
++	return (ret < 0 && ret != -ENOENT ? -ret : 0);
++}
++
++static struct rinode *
++inode_find(uint64_t id)
++{
++	struct rinode *ino;
++
++	for (ino = G.inodes; ino != NULL; ino = ino->next)
++		if (ino->id == id)
++			return (ino);
++	return (NULL);
++}
++
++static int
++inode_unlinked(uint64_t id)
++{
++	struct rinode *ino;
++
++	if ((ino = inode_find(id)) != NULL) {
++		ino->unlinked = 1;
++		return (0);
++	}
++	return (inode_destroy(id));
++}
++
++static int
++inode_release(struct rinode *ino)
++{
++	struct rinode **pp;
++	int ret = 0;
++
++	if (--ino->refs > 0)
++		return (0);
++	for (pp = &G.inodes; *pp != ino; pp = &(*pp)->next)
++		;
++	*pp = ino->next;
++	if (ino->unlinked)
++		ret = inode_destroy(ino->id);
++	pthread_mutex_destroy(&ino->mu);
++	free(ino);
++	return (ret);
++}
++
++/* Holes read as zeroes: BDB writes pages past the end of a file. */
++static int
++data_io(uint64_t id, int is_write, char *buf, size_t n, uint64_t off)
++{
++	char oid[MAX_OID];
++	uint64_t o, co;
++	size_t done, len;
++	int r;
++
++	for (done = 0; done < n; done += len) {
++		o = off + done;
++		co = o % G.chunk;
++		len = G.chunk - (size_t)co;
++		if (len > n - done)
++			len = n - done;
++		chunk_oid(id, o / G.chunk, oid);
++		if (is_write) {
++			if ((r = rados_write(G.io,
++			    oid, buf + done, len, co)) < 0)
++				return (-r);
++		} else {
++			r = rados_read(G.io, oid, buf + done, len, co);
++			if (r == -ENOENT)
++				r = 0;
++			if (r < 0)
++				return (-r);
++			if ((size_t)r < len)
++				memset(buf + done + r, 0, len - (size_t)r);
++		}
++	}
++	return (0);
++}
++
++static struct rfd *
++fd_get(int fd)
++{
++	struct rfd *f;
++
++	pthread_mutex_lock(&G.mu);
++	f = fd >= 0 && fd < G.nfds ? G.fds[fd] : NULL;
++	pthread_mutex_unlock(&G.mu);
++	return (f);
++}
++
++static int
++fd_alloc(struct rfd *f)
++{
++	struct rfd **nf;
++	int fd, n;
++
++	for (fd = 0; fd < G.nfds; ++fd)
++		if (G.fds[fd] == NULL)
++			break;
++	if (fd == G.nfds) {
++		n = G.nfds ? G.nfds * 2 : 64;
++		if ((nf = realloc(G.fds, (size_t)n * sizeof(*nf))) == NULL)
++			return (-1);
++		memset(nf + G.nfds, 0, (size_t)(n - G.nfds) * sizeof(*nf));
++		G.fds = nf;
++		G.nfds = n;
++	}
++	G.fds[fd] = f;
++	return (fd);
++}
++
++static ssize_t
++rfd_pread(struct rfd *f, void *buf, size_t n, off_t off)
++{
++	uint64_t size;
++	int ret;
++
++	if (off < 0) {
++		errno = EINVAL;
++		return (-1);
++	}
++	pthread_mutex_lock(&f->ino->mu);
++	size = f->ino->size;
++	pthread_mutex_unlock(&f->ino->mu);
++	if ((uint64_t)off >= size)
++		return (0);
++	if ((uint64_t)off + n > size)
++		n = (size_t)(size - (uint64_t)off);
++	if ((ret = data_io(f->ino->id, 0, buf, n, (uint64_t)off)) != 0) {
++		errno = ret;
++		return (-1);
++	}
++	return ((ssize_t)n);
++}
++
++static ssize_t
++rfd_pwrite(struct rfd *f, const void *buf, size_t n, off_t off)
++{
++	struct rinode *ino = f->ino;
++	int ret = 0;
++
++	if (off < 0) {
++		errno = EINVAL;
++		return (-1);
++	}
++	if ((ret = data_io(ino->id, 1, (char *)buf, n, (uint64_t)off)) != 0) {
++		errno = ret;
++		return (-1);
++	}
++	/* Length after data: a crash must not expose unwritten bytes. */
++	pthread_mutex_lock(&ino->mu);
++	if ((uint64_t)off + n > ino->size &&
++	    (ret = size_set(ino->id, (uint64_t)off + n)) == 0)
++		ino->size = (uint64_t)off + n;
++	pthread_mutex_unlock(&ino->mu);
++	if (ret != 0) {
++		errno = ret;
++		return (-1);
++	}
++	return ((ssize_t)n);
++}
++
++static int
++h_open(const char *path, int flags, ...)
++{
++	char key[MAX_PATH];
++	struct rinode *ino = NULL;
++	struct rfd *f;
++	uint64_t id, size;
++	int ret, fd;
++
++	if ((ret = path_key(path, key)) != 0)
++		goto out;
++	if (key[0] == '\0') {
++		ret = EISDIR;
++		goto out;
++	}
++	pthread_mutex_lock(&G.mu);
++	ret = ns_get(key, &id);
++	if (ret == 0 && (flags & O_CREAT) && (flags & O_EXCL))
++		ret = EEXIST;
++	else if (ret == ENOENT && (flags & O_CREAT)) {
++		/* Inode first: a crash leaves an orphan, not a dangling name. */
++		if ((ret = inode_create(&id)) == 0 &&
++		    (ret = ns_update(NULL, key, id)) != 0)
++			(void)inode_destroy(id);
++	}
++	if (ret != 0)
++		goto unlock;
++
++	if ((ino = inode_find(id)) == NULL) {
++		if ((ret = size_get(id, &size)) != 0)
++			goto unlock;
++		if ((ino = calloc(1, sizeof(*ino))) == NULL) {
++			ret = ENOMEM;
++			goto unlock;
++		}
++		ino->id = id;
++		ino->size = size;
++		pthread_mutex_init(&ino->mu, NULL);
++		ino->next = G.inodes;
++		G.inodes = ino;
++	}
++	ino->refs++;
++	if ((flags & O_TRUNC) && ino->size != 0) {
++		if ((ret = size_set(id, 0)) != 0 ||
++		    (ret = chunks_trim(id, ino->size, 0)) != 0)
++			goto release;
++		ino->size = 0;
++	}
++	if ((f = calloc(1, sizeof(*f))) == NULL) {
++		ret = ENOMEM;
++		goto release;
++	}
++	f->ino = ino;
++	if ((fd = fd_alloc(f)) < 0) {
++		free(f);
++		ret = ENOMEM;
++		goto release;
++	}
++	pthread_mutex_unlock(&G.mu);
++	return (fd);
++
++release:
++	(void)inode_release(ino);
++unlock:
++	pthread_mutex_unlock(&G.mu);
++out:
++	errno = ret;
++	return (-1);
++}
++
++static int
++h_close(int fd)
++{
++	struct rfd *f;
++	int ret;
++
++	pthread_mutex_lock(&G.mu);
++	if ((f = fd >= 0 && fd < G.nfds ? G.fds[fd] : NULL) == NULL)
++		ret = EBADF;
++	else {
++		G.fds[fd] = NULL;
++		ret = inode_release(f->ino);
++		free(f);
++	}
++	pthread_mutex_unlock(&G.mu);
++	return (ret);
++}
++
++static ssize_t
++h_pread(int fd, void *buf, size_t n, off_t off)
++{
++	struct rfd *f;
++
++	if ((f = fd_get(fd)) == NULL) {
++		errno = EBADF;
++		return (-1);
++	}
++	return (rfd_pread(f, buf, n, off));
++}
++
++static ssize_t
++h_pwrite(int fd, const void *buf, size_t n, off_t off)
++{
++	struct rfd *f;
++
++	if ((f = fd_get(fd)) == NULL) {
++		errno = EBADF;
++		return (-1);
++	}
++	return (rfd_pwrite(f, buf, n, off));
++}
++
++/* pos needs no lock: BDB serializes read/write/seek per handle. */
++static ssize_t
++h_read(int fd, void *buf, size_t n)
++{
++	struct rfd *f;
++	ssize_t nr;
++
++	if ((f = fd_get(fd)) == NULL) {
++		errno = EBADF;
++		return (-1);
++	}
++	if ((nr = rfd_pread(f, buf, n, f->pos)) > 0)
++		f->pos += nr;
++	return (nr);
++}
++
++static ssize_t
++h_write(int fd, const void *buf, size_t n)
++{
++	struct rfd *f;
++	ssize_t nw;
++
++	if ((f = fd_get(fd)) == NULL) {
++		errno = EBADF;
++		return (-1);
++	}
++	if ((nw = rfd_pwrite(f, buf, n, f->pos)) > 0)
++		f->pos += nw;
++	return (nw);
++}
++
++static int
++h_seek(int fd, off_t off, int whence)
++{
++	struct rfd *f;
++	off_t base;
++
++	if ((f = fd_get(fd)) == NULL)
++		return (EBADF);
++	switch (whence) {
++	case SEEK_SET:
++		base = 0;
++		break;
++	case SEEK_CUR:
++		base = f->pos;
++		break;
++	case SEEK_END:
++		pthread_mutex_lock(&f->ino->mu);
++		base = (off_t)f->ino->size;
++		pthread_mutex_unlock(&f->ino->mu);
++		break;
++	default:
++		return (EINVAL);
++	}
++	if (base + off < 0)
++		return (EINVAL);
++	f->pos = base + off;
++	return (0);
++}
++
++static int
++h_fsync(int fd)
++{
++	/* Writes return only once durable on all replicas. */
++	return (fd_get(fd) == NULL ? EBADF : 0);
++}
++
++static int
++h_ftruncate(int fd, off_t len)
++{
++	struct rinode *ino;
++	struct rfd *f;
++	int ret;
++
++	if ((f = fd_get(fd)) == NULL)
++		return (EBADF);
++	if (len < 0)
++		return (EINVAL);
++	ino = f->ino;
++	pthread_mutex_lock(&ino->mu);
++	/* Length first: a crash must not leave a zero-filled tail. */
++	if ((ret = size_set(ino->id, (uint64_t)len)) == 0) {
++		ret = chunks_trim(ino->id, ino->size, (uint64_t)len);
++		ino->size = (uint64_t)len;
++	}
++	pthread_mutex_unlock(&ino->mu);
++	return (ret);
++}
++
++static int
++h_ioinfo(const char *path, int fd,
++    u_int32_t *mbytesp, u_int32_t *bytesp, u_int32_t *iosizep)
++{
++	char key[MAX_PATH];
++	struct rfd *f;
++	uint64_t size, id;
++	int ret;
++
++	if ((f = fd_get(fd)) != NULL) {
++		pthread_mutex_lock(&f->ino->mu);
++		size = f->ino->size;
++		pthread_mutex_unlock(&f->ino->mu);
++	} else {
++		if ((ret = path_key(path, key)) != 0)
++			return (ret);
++		pthread_mutex_lock(&G.mu);
++		if ((ret = ns_get(key, &id)) == 0)
++			ret = size_get(id, &size);
++		pthread_mutex_unlock(&G.mu);
++		if (ret != 0)
++			return (ret);
++	}
++	if (mbytesp != NULL)
++		*mbytesp = (u_int32_t)(size / (1024 * 1024));
++	if (bytesp != NULL)
++		*bytesp = (u_int32_t)(size % (1024 * 1024));
++	if (iosizep != NULL)
++		*iosizep = 4096;
++	return (0);
++}
++
++/*
++ * Directories are not stored, but BDB checks that data and log
++ * directories exist: answer "directory" for any non-file it asks about.
++ */
++static int
++h_exists(const char *path, int *isdirp)
++{
++	char key[MAX_PATH];
++	uint64_t id;
++	int ret;
++
++	if ((ret = path_key(path, key)) != 0)
++		return (ret);
++	pthread_mutex_lock(&G.mu);
++	ret = ns_get(key, &id);
++	pthread_mutex_unlock(&G.mu);
++	if (ret == 0) {
++		if (isdirp != NULL)
++			*isdirp = 0;
++		return (0);
++	}
++	if (ret == ENOENT && isdirp != NULL) {
++		*isdirp = 1;
++		return (0);
++	}
++	return (ret);
++}
++
++static int
++h_unlink(const char *path)
++{
++	char key[MAX_PATH];
++	uint64_t id;
++	int ret;
++
++	if ((ret = path_key(path, key)) != 0)
++		return (ret);
++	pthread_mutex_lock(&G.mu);
++	if ((ret = ns_get(key, &id)) == 0 &&
++	    (ret = ns_update(key, NULL, 0)) == 0)
++		ret = inode_unlinked(id);
++	pthread_mutex_unlock(&G.mu);
++	return (ret);
++}
++
++static int
++h_rename(const char *from, const char *to)
++{
++	char fk[MAX_PATH], tk[MAX_PATH];
++	uint64_t id, old_id;
++	int ret, displaced;
++
++	if ((ret = path_key(from, fk)) != 0 || (ret = path_key(to, tk)) != 0)
++		return (ret);
++	if (strcmp(fk, tk) == 0)
++		return (0);
++	if (tk[0] == '\0')
++		return (EISDIR);
++	pthread_mutex_lock(&G.mu);
++	if ((ret = ns_get(fk, &id)) == 0) {
++		displaced = ns_get(tk, &old_id) == 0;
++		if ((ret = ns_update(fk, tk, id)) == 0 && displaced)
++			ret = inode_unlinked(old_id);
++	}
++	pthread_mutex_unlock(&G.mu);
++	return (ret);
++}
++
++static int
++h_dirlist(const char *dir, char ***namesp, int *cntp)
++{
++	char key[MAX_PATH], prefix[MAX_PATH + 1], after[MAX_PATH + 1];
++	char **names = NULL, **nn, *k, *v;
++	size_t plen, kl, vl;
++	int cnt = 0, cap = 0, ret, prval;
++	unsigned char more;
++	rados_read_op_t op;
++	rados_omap_iter_t it;
++
++	if ((ret = path_key(dir, key)) != 0)
++		return (ret);
++	snprintf(prefix, sizeof(prefix), "%s/", key);
++	plen = strlen(prefix);
++	after[0] = '\0';
++	pthread_mutex_lock(&G.mu);
++	do {
++		more = 0;
++		prval = 0;
++		op = rados_create_read_op();
++		rados_read_op_omap_get_vals2(op, after, prefix, OMAP_PAGE,
++		    &it, &more, &prval);
++		ret = rados_read_op_operate(op, G.io, G.dirobj, 0);
++		if (ret == 0 && prval < 0)
++			ret = prval;
++		if (ret < 0) {
++			rados_release_read_op(op);
++			ret = -ret;
++			break;
++		}
++		while (rados_omap_get_next2(it, &k, &v, &kl, &vl) == 0 &&
++		    k != NULL) {
++			snprintf(after, sizeof(after), "%.*s", (int)kl, k);
++			if (memchr(k + plen, '/', kl - plen) != NULL)
++				continue;
++			if (cnt == cap) {
++				cap = cap ? cap * 2 : 32;
++				if ((nn = realloc(names,
++				    (size_t)cap * sizeof(*nn))) == NULL) {
++					ret = ENOMEM;
++					break;
++				}
++				names = nn;
++			}
++			if ((names[cnt] =
++			    strndup(k + plen, kl - plen)) == NULL) {
++				ret = ENOMEM;
++				break;
++			}
++			++cnt;
++		}
++		rados_omap_get_end(it);
++		rados_release_read_op(op);
++	} while (ret == 0 && more);
++	pthread_mutex_unlock(&G.mu);
++
++	if (ret != 0) {
++		while (cnt > 0)
++			free(names[--cnt]);
++		free(names);
++		return (ret);
++	}
++	*namesp = names;
++	*cntp = cnt;
++	return (0);
++}
++
++static void
++h_dirfree(char **names, int cnt)
++{
++	while (cnt > 0)
++		free(names[--cnt]);
++	free(names);
++}
++
++static int
++h_fileid(const char *path, u_int32_t *inop, u_int32_t *devp)
++{
++	char key[MAX_PATH];
++	uint64_t id;
++	int ret;
++
++	if ((ret = path_key(path, key)) != 0)
++		return (ret);
++	pthread_mutex_lock(&G.mu);
++	ret = ns_get(key, &id);
++	pthread_mutex_unlock(&G.mu);
++	if (ret != 0)
++		return (ret);
++	*inop = (u_int32_t)id;
++	*devp = (u_int32_t)(id >> 32);
++	return (0);
++}
++
++static void
++set_hooks(int on)
++{
++	db_env_set_func_open(on ? h_open : NULL);
++	db_env_set_func_close(on ? h_close : NULL);
++	db_env_set_func_pread(on ? h_pread : NULL);
++	db_env_set_func_pwrite(on ? h_pwrite : NULL);
++	db_env_set_func_read(on ? h_read : NULL);
++	db_env_set_func_write(on ? h_write : NULL);
++	db_env_set_func_seek(on ? h_seek : NULL);
++	db_env_set_func_fsync(on ? h_fsync : NULL);
++	db_env_set_func_ftruncate(on ? h_ftruncate : NULL);
++	db_env_set_func_ioinfo(on ? h_ioinfo : NULL);
++	db_env_set_func_exists(on ? h_exists : NULL);
++	db_env_set_func_unlink(on ? h_unlink : NULL);
++	db_env_set_func_rename(on ? h_rename : NULL);
++	db_env_set_func_dirlist(on ? h_dirlist : NULL);
++	db_env_set_func_dirfree(on ? h_dirfree : NULL);
++	db_env_set_func_fileid(on ? h_fileid : NULL);
++}
++
++int
++db_rados_init(rados_ioctx_t io, const db_rados_config *cfg)
++{
++	rados_write_op_t op;
++	unsigned char rnd[8];
++	int ret, i;
++
++	if (G.ready)
++		return (EBUSY);
++	if (cfg == NULL || cfg->obj_prefix == NULL ||
++	    cfg->obj_prefix[0] == '\0' ||
++	    strlen(cfg->obj_prefix) >= sizeof(G.pfx))
++		return (EINVAL);
++	G.chunk = cfg->chunk_size ? cfg->chunk_size : DEFAULT_CHUNK;
++	if (G.chunk % 512 != 0)
++		return (EINVAL);
++	G.io = io;
++	strcpy(G.pfx, cfg->obj_prefix);
++	snprintf(G.dirobj, sizeof(G.dirobj), "%s.dir", G.pfx);
++
++	op = rados_create_write_op();
++	rados_write_op_create(op, LIBRADOS_CREATE_IDEMPOTENT, NULL);
++	ret = rados_write_op_operate2(op, G.io, G.dirobj, NULL, 0);
++	rados_release_write_op(op);
++	if (ret < 0)
++		return (-ret);
++
++	if (getrandom(rnd, sizeof(rnd), 0) != sizeof(rnd))
++		return (EIO);
++	for (i = 0; i < 8; ++i)
++		snprintf(G.cookie + 2 * i, 3, "%02x", rnd[i]);
++	ret = rados_lock_exclusive(G.io, G.dirobj, LOCK_NAME, G.cookie,
++	    "Berkeley DB writer", NULL, 0);
++	if (ret == -EEXIST)
++		ret = -EBUSY;
++	if (ret < 0)
++		return (-ret);
++
++	G.ready = 1;
++	set_hooks(1);
++	return (0);
++}
++
++int
++db_rados_shutdown(void)
++{
++	int ret;
++
++	if (!G.ready)
++		return (0);
++	pthread_mutex_lock(&G.mu);
++	ret = G.inodes != NULL ? EBUSY : 0;
++	pthread_mutex_unlock(&G.mu);
++	if (ret != 0)
++		return (ret);
++
++	set_hooks(0);
++	ret = rados_unlock(G.io, G.dirobj, LOCK_NAME, G.cookie);
++	free(G.fds);
++	G.fds = NULL;
++	G.nfds = 0;
++	G.ready = 0;
++	return (ret < 0 && ret != -ENOENT ? -ret : 0);
++}
+diff --git a/contrib/rados/db_rados.h b/contrib/rados/db_rados.h
+new file mode 100644
+index 000000000..0322f93f2
+--- /dev/null
++++ b/contrib/rados/db_rados.h
+@@ -0,0 +1,29 @@
++/*
++ * DB_PRIVATE and DB_NOMMAP are required: shared regions and mmap need local
++ * files, and nothing here is stored locally.
++ */
++#ifndef DB_RADOS_H
++#define	DB_RADOS_H
++
++#include <stdint.h>
++#include <rados/librados.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct {
++	const char *obj_prefix;
++	uint32_t chunk_size;	/* A multiple of the page size, so that no
++				   page spans two objects: RADOS writes are
++				   atomic only per object. */
++} db_rados_config;
++
++int db_rados_init(rados_ioctx_t io, const db_rados_config *cfg);
++
++int db_rados_shutdown(void);
++
++#ifdef __cplusplus
++}
++#endif
++#endif /* !DB_RADOS_H */
+diff --git a/contrib/rados/micro-ceph.sh b/contrib/rados/micro-ceph.sh
+new file mode 100755
+index 000000000..09aa73734
+--- /dev/null
++++ b/contrib/rados/micro-ceph.sh
+@@ -0,0 +1,84 @@
++#!/bin/sh
++# OSD_GB defaults to 8: Ceph 20 keeps up to ~2 GiB of RocksDB metadata per
++# OSD during the tests.  The mon disk thresholds are lowered because the mon
++# stops itself when the host disk is nearly full, even for a test cluster.
++set -e
++DIR=${1:?usage: [NOSD=n] [SIZE=n] micro-ceph.sh DIR}
++NOSD=${NOSD:-1}
++SIZE=${SIZE:-1}
++STORE=${STORE:-memstore}
++OSD_GB=${OSD_GB:-8}
++case $STORE in
++memstore)  STORE_CONF="osd objectstore = memstore
++memstore device bytes = 1073741824" ;;
++bluestore) STORE_CONF="osd objectstore = bluestore
++bluestore block create = true
++bluestore block size = $((OSD_GB * 1024 * 1024 * 1024))
++osd memory target = 939524096" ;;
++*) echo "STORE must be memstore or bluestore" >&2; exit 1 ;;
++esac
++[ "$SIZE" -le "$NOSD" ] || { echo "SIZE must be <= NOSD" >&2; exit 1; }
++MIN_SIZE=$(( SIZE - SIZE / 2 ))
++rm -rf "$DIR"; mkdir -p "$DIR"; DIR=$(cd "$DIR" && pwd)
++FSID=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid)
++IP=127.0.0.1
++
++cat > "$DIR/ceph.conf" <<EOF
++[global]
++fsid = $FSID
++mon host = v2:$IP:3300
++auth cluster required = none
++auth service required = none
++auth client required = none
++osd pool default size = $SIZE
++osd pool default min size = $MIN_SIZE
++osd crush chooseleaf type = 0
++mon allow pool size one = true
++mon allow pool delete = true
++mon data avail warn = 5
++mon data avail crit = 1
++$STORE_CONF
++run dir = $DIR/run
++log file = $DIR/\$name.log
++admin socket = $DIR/run/\$name.asok
++[mon.a]
++mon data = $DIR/mon.a
++[mgr.x]
++mgr data = $DIR/mgr.x
++EOF
++i=0
++while [ $i -lt "$NOSD" ]; do
++	printf '[osd.%d]\nosd data = %s/osd.%d\n' $i "$DIR" $i >> "$DIR/ceph.conf"
++	mkdir -p "$DIR/osd.$i"
++	i=$((i+1))
++done
++export CEPH_CONF="$DIR/ceph.conf"
++mkdir -p "$DIR/run" "$DIR/mon.a" "$DIR/mgr.x"
++
++monmaptool --create --fsid "$FSID" --addv a "[v2:$IP:3300]" "$DIR/monmap" >/dev/null
++ceph-mon -i a --mkfs --monmap "$DIR/monmap"
++ceph-mon -i a
++ceph-mgr -i x
++
++i=0
++while [ $i -lt "$NOSD" ]; do
++	OSD_UUID=$(cat /proc/sys/kernel/random/uuid)
++	ceph osd new "$OSD_UUID" $i >/dev/null
++	ceph-osd -i $i --mkfs --osd-uuid "$OSD_UUID" 2>/dev/null
++	ceph-osd -i $i
++	i=$((i+1))
++done
++ceph osd pool create bdb 32 >/dev/null 2>&1
++ceph osd pool set bdb size "$SIZE" --yes-i-really-mean-it >/dev/null 2>&1 || true
++ceph osd pool set bdb min_size "$MIN_SIZE" >/dev/null 2>&1 || true
++ceph osd pool application enable bdb rados >/dev/null 2>&1
++
++i=0
++until [ "$(ceph pg stat 2>/dev/null | grep -c 'active+clean')" -gt 0 ] &&
++    ! ceph pg stat 2>/dev/null | grep -qE 'peering|creating|unknown|undersized|degraded' &&
++    rados -p bdb put probe /etc/hostname 2>/dev/null; do
++	i=$((i+1)); [ $i -gt 120 ] && { echo "cluster did not come up" >&2; ceph -s >&2; exit 1; }
++	sleep 1
++done
++rados -p bdb rm probe
++echo "ceph up ($NOSD $STORE OSDs, pool bdb size $SIZE min_size $MIN_SIZE): export CEPH_CONF=$DIR/ceph.conf"
+diff --git a/contrib/rados/osd-failure-test.sh b/contrib/rados/osd-failure-test.sh
+new file mode 100755
+index 000000000..0cd8a2eb6
+--- /dev/null
++++ b/contrib/rados/osd-failure-test.sh
+@@ -0,0 +1,103 @@
++#!/bin/sh
++set -e
++cd "$(dirname "$0")"
++: "${CEPH_CONF:?set CEPH_CONF}"
++POOL=bdb
++P=ofail$(date +%s)
++T=./test_rados
++
++step() { printf '\n== %s\n' "$*"; }
++pgs_json() { ceph pg ls-by-pool $POOL -f json 2>/dev/null; }
++pg_counts() {
++	pgs_json | python3 -c '
++import json, sys
++st = [p["state"].split("+") for p in json.load(sys.stdin)["pg_stats"]]
++print(len(st), sum("active" in s for s in st),
++      sum(s == ["active", "clean"] for s in st),
++      sum("undersized" in s for s in st))'
++}
++wait_until() {
++	limit=$1 desc=$2; shift 2; n=0
++	until "$@"; do
++		n=$((n + 1))
++		[ $n -le "$limit" ] || { echo "timeout: $desc" >&2; ceph -s >&2; exit 1; }
++		sleep 1
++	done
++}
++all_clean()      { set -- $(pg_counts); [ "$1" -gt 0 ] && [ "$3" -eq "$1" ]; }
++all_undersized() { set -- $(pg_counts); [ "$4" -eq "$1" ] && [ "$2" -eq "$1" ]; }
++show_pgs()       { echo "   pg: $(ceph pg stat)"; }
++osd_pid()        { pgrep -f "ceph-osd -i $1\$" || true; }
++stop_osd() {
++	kill "$(osd_pid "$1")"
++	wait_until 60 "osd.$1 exit" sh -c "! pgrep -f 'ceph-osd -i $1\$' >/dev/null"
++	ceph osd down "$1" >/dev/null 2>&1	# heartbeat detection takes ~20 s
++	echo "   osd.$1 stopped"
++}
++start_osd() { ceph-osd -i "$1" 2>/dev/null; echo "   osd.$1 started"; }
++
++show_osds()      { ceph osd tree | grep -E 'osd\.[0-9]' | sed 's/^/   /'; }
++down_osd() {
++	stop_osd "$1"
++	wait_until 120 "PGs active+undersized" all_undersized
++	show_pgs
++	show_osds
++}
++up_osd() {
++	s=$(date +%s)
++	start_osd "$1"
++	wait_until 600 "recovery" all_clean
++	echo "   all PGs active+clean after $(( $(date +%s) - s ))s"
++	show_pgs
++}
++
++recovery_done() {
++	pgs_json | python3 -c '
++import json, sys
++pgs = json.load(sys.stdin)["pg_stats"]
++n = lambda k: sum(p["stat_sum"][k] for p in pgs)
++clean = sum(p["state"] == "active+clean" for p in pgs)
++d, m, u = (n("num_objects_degraded"), n("num_objects_missing_on_primary"),
++           n("num_objects_unfound"))
++print(f"   PGs active+clean: {clean}/{len(pgs)}")
++print(f"   objects degraded: {d}, missing: {m}, unfound: {u}")
++sys.exit(0 if clean == len(pgs) and d == m == u == 0 else 1)'
++	show_osds
++}
++
++make -s test_rados
++ceph osd set noout >/dev/null 2>&1	# otherwise data rebalances away from the stopped OSD
++wait_until 120 "clean start" all_clean
++
++step "0. initial state"
++show_pgs
++show_osds
++
++step "1. write"
++$T $P put keyA valueA
++
++step "2. stop osd.1"
++down_osd 1
++
++step "3. write"
++$T $P put keyB valueB
++
++step "4. restart osd.1 and wait for recovery"
++up_osd 1
++
++step "5. confirm recovery finished"
++recovery_done
++
++step "6. stop osd.0"
++down_osd 0
++
++step "7. read what steps 1 and 3 wrote"
++$T $P get keyA valueA
++$T $P get keyB valueB
++
++step "8. restart osd.0 and wait for recovery"
++up_osd 0
++
++ceph osd unset noout >/dev/null 2>&1
++echo
++echo "OSD failure scenario: PASSED"
+diff --git a/contrib/rados/test_rados.c b/contrib/rados/test_rados.c
+new file mode 100644
+index 000000000..820ca43fa
+--- /dev/null
++++ b/contrib/rados/test_rados.c
+@@ -0,0 +1,77 @@
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <db.h>
++#include "db_rados.h"
++
++#define	CHK(x) do {							\
++	int __r = (x);							\
++	if (__r != 0) {							\
++		fprintf(stderr, "%s:%d: %s: %s\n", __FILE__, __LINE__,	\
++		    #x, db_strerror(__r));				\
++		exit(1);						\
++	}								\
++} while (0)
++
++int
++main(int argc, char *argv[])
++{
++	rados_t cluster;
++	rados_ioctx_t io;
++	db_rados_config cfg;
++	DB_ENV *env;
++	DB *db;
++	DBT key, val;
++	int put, ret, ok;
++
++	if (argc != 5 ||
++	    (strcmp(argv[2], "put") != 0 && strcmp(argv[2], "get") != 0)) {
++		fprintf(stderr, "usage: %s PREFIX put|get KEY VALUE\n", argv[0]);
++		return (2);
++	}
++	put = strcmp(argv[2], "put") == 0;
++
++	CHK(rados_create(&cluster, NULL) < 0 ? EIO : 0);
++	CHK(rados_conf_read_file(cluster, NULL) < 0 ? EIO : 0);
++	CHK(rados_connect(cluster) < 0 ? EIO : 0);
++	CHK(rados_ioctx_create(cluster, "bdb", &io) < 0 ? EIO : 0);
++	memset(&cfg, 0, sizeof(cfg));
++	cfg.obj_prefix = argv[1];
++	CHK(db_rados_init(io, &cfg));
++
++	CHK(db_env_create(&env, 0));
++	env->set_errfile(env, stderr);
++	CHK(env->set_flags(env, DB_NOMMAP, 1));
++	CHK(env->open(env, "/rados", DB_CREATE | DB_PRIVATE | DB_RECOVER |
++	    DB_INIT_TXN | DB_INIT_LOCK | DB_INIT_LOG | DB_INIT_MPOOL, 0));
++	CHK(db_create(&db, env, 0));
++	CHK(db->open(db, NULL, "main.db", NULL, DB_BTREE,
++	    DB_CREATE | DB_AUTO_COMMIT, 0));
++
++	memset(&key, 0, sizeof(key));
++	memset(&val, 0, sizeof(val));
++	key.data = argv[3];
++	key.size = (u_int32_t)strlen(argv[3]);
++	if (put) {
++		val.data = argv[4];
++		val.size = (u_int32_t)strlen(argv[4]);
++		CHK(db->put(db, NULL, &key, &val, DB_AUTO_COMMIT));
++		printf("put %s = %s\n", argv[3], argv[4]);
++		ok = 1;
++	} else {
++		ret = db->get(db, NULL, &key, &val, 0);
++		ok = ret == 0 && val.size == strlen(argv[4]) &&
++		    memcmp(val.data, argv[4], val.size) == 0;
++		printf("get %s = %.*s (%s)\n", argv[3],
++		    ret == 0 ? (int)val.size : 9,
++		    ret == 0 ? (char *)val.data : "not found",
++		    ok ? "OK" : "WRONG");
++	}
++
++	CHK(db->close(db, 0));
++	CHK(env->close(env, 0));
++	CHK(db_rados_shutdown());
++	return (ok ? 0 : 1);
++}
+diff --git a/src/common/os_method.c b/src/common/os_method.c
+index a8cfa2314..57637f433 100644
+--- a/src/common/os_method.c
++++ b/src/common/os_method.c
+@@ -89,6 +89,18 @@ db_env_set_func_fsync(func_fsync)
+ 	return (0);
+ }
+ 
++/*
++ * EXTERN: int db_env_set_func_fileid
++ * EXTERN:     __P((int (*)(const char *, u_int32_t *, u_int32_t *)));
++ */
++int
++db_env_set_func_fileid(func_fileid)
++	int (*func_fileid) __P((const char *, u_int32_t *, u_int32_t *));
++{
++	DB_GLOBAL(j_fileid) = func_fileid;
++	return (0);
++}
++
+ /*
+  * EXTERN: int db_env_set_func_ftruncate __P((int (*)(int, off_t)));
+  */
+diff --git a/src/dbinc/globals.h b/src/dbinc/globals.h
+index a5e7003a9..9769082ef 100644
+--- a/src/dbinc/globals.h
++++ b/src/dbinc/globals.h
+@@ -84,6 +84,7 @@ typedef struct __db_globals {
+ 	int	(*j_unlink) __P((const char *));
+ 	ssize_t	(*j_write) __P((int, const void *, size_t));
+ 	int	(*j_yield) __P((u_long, u_long));
++	int	(*j_fileid) __P((const char *, u_int32_t *, u_int32_t *));
+ } DB_GLOBALS;
+ 
+ extern	DB_GLOBALS	__db_global_values;
+diff --git a/src/dbinc_auto/ext_def.in b/src/dbinc_auto/ext_def.in
+index 234a36be3..e25f0efa1 100644
+--- a/src/dbinc_auto/ext_def.in
++++ b/src/dbinc_auto/ext_def.in
+@@ -14,6 +14,7 @@
+ #define	db_env_set_func_exists db_env_set_func_exists@DB_VERSION_UNIQUE_NAME@
+ #define	db_env_set_func_free db_env_set_func_free@DB_VERSION_UNIQUE_NAME@
+ #define	db_env_set_func_fsync db_env_set_func_fsync@DB_VERSION_UNIQUE_NAME@
++#define	db_env_set_func_fileid db_env_set_func_fileid@DB_VERSION_UNIQUE_NAME@
+ #define	db_env_set_func_ftruncate db_env_set_func_ftruncate@DB_VERSION_UNIQUE_NAME@
+ #define	db_env_set_func_ioinfo db_env_set_func_ioinfo@DB_VERSION_UNIQUE_NAME@
+ #define	db_env_set_func_malloc db_env_set_func_malloc@DB_VERSION_UNIQUE_NAME@
+diff --git a/src/dbinc_auto/ext_prot.in b/src/dbinc_auto/ext_prot.in
+index 83491d50e..5cebdc695 100644
+--- a/src/dbinc_auto/ext_prot.in
++++ b/src/dbinc_auto/ext_prot.in
+@@ -18,6 +18,7 @@ int db_env_set_func_dirlist __P((int (*)(const char *, char ***, int *)));
+ int db_env_set_func_exists __P((int (*)(const char *, int *)));
+ int db_env_set_func_free __P((void (*)(void *)));
+ int db_env_set_func_fsync __P((int (*)(int)));
++int db_env_set_func_fileid __P((int (*)(const char *, u_int32_t *, u_int32_t *)));
+ int db_env_set_func_ftruncate __P((int (*)(int, off_t)));
+ int db_env_set_func_ioinfo __P((int (*)(const char *, int, u_int32_t *, u_int32_t *, u_int32_t *)));
+ int db_env_set_func_malloc __P((void *(*)(size_t)));
+diff --git a/src/env/env_globals.c b/src/env/env_globals.c
+index 9bcecdc40..40bfcbdb5 100644
+--- a/src/env/env_globals.c
++++ b/src/env/env_globals.c
+@@ -56,5 +56,6 @@ DB_GLOBALS __db_global_values = {
+ 	NULL,				/* j_seek */
+ 	NULL,				/* j_unlink */
+ 	NULL,				/* j_write */
+-	NULL				/* j_yield */
++	NULL,				/* j_yield */
++	NULL				/* j_fileid */
+ };
+diff --git a/src/os/os_fid.c b/src/os/os_fid.c
+index 6a3786e0d..b10fbbe2d 100644
+--- a/src/os/os_fid.c
++++ b/src/os/os_fid.c
+@@ -44,7 +44,19 @@ __os_fileid(env, fname, unique_okay, fidp)
+ 	 * Clear the buffer.
+ 	 */
+ 	memset(fidp, 0, DB_FILE_ID_LEN);
+-	RETRY_CHK((stat(CHAR_STAR_CAST fname, &sb)), ret);
++	if (DB_GLOBAL(j_fileid) != NULL) {
++		/* stat(2) cannot see files kept by an application I/O layer. */
++		u_int32_t f_ino, f_dev;
++
++		if ((ret = DB_GLOBAL(j_fileid)(fname, &f_ino, &f_dev)) != 0) {
++			__db_syserr(env, ret, DB_STR_A("0158",
++			    "stat: %s", "%s"), fname);
++			return (__os_posix_err(ret));
++		}
++		sb.st_ino = (ino_t)f_ino;
++		sb.st_dev = (dev_t)f_dev;
++	} else
++		RETRY_CHK((stat(CHAR_STAR_CAST fname, &sb)), ret);
+ 	if (ret != 0) {
+ 		__db_syserr(env, ret, DB_STR_A("0158",
+ 		    "stat: %s", "%s"), fname);
+diff --git a/src/os/os_rw.c b/src/os/os_rw.c
+index ee2a67dd3..c1df4f3c7 100644
+--- a/src/os/os_rw.c
++++ b/src/os/os_rw.c
+@@ -203,23 +203,16 @@ __os_read(env, fhp, addr, len, nrp)
+ 		    "fileops: read %s: %lu bytes", "%s %lu"),
+ 		    fhp->name, (u_long)len);
+ 
+-	if (DB_GLOBAL(j_read) != NULL) {
+-		*nrp = len;
+-		LAST_PANIC_CHECK_BEFORE_IO(env);
+-		if (DB_GLOBAL(j_read)(fhp->fd, addr, len) != (ssize_t)len) {
+-			ret = __os_get_syserr();
+-			__db_syserr(env, ret, DB_STR_A("0133",
+-			    "read: %#lx, %lu", "%#lx %lu"),
+-			    P_TO_ULONG(addr), (u_long)len);
+-			ret = __os_posix_err(ret);
+-		}
+-		return (ret);
+-	}
+-
++	/*
++	 * A short read at end of file is not an error for a read hook either:
++	 * opening a new, empty log file depends on it.
++	 */
+ 	for (taddr = addr, offset = 0;
+ 	    offset < len; taddr += nr, offset += (u_int32_t)nr) {
+ 		LAST_PANIC_CHECK_BEFORE_IO(env);
+-		RETRY_CHK(((nr = read(fhp->fd,
++		RETRY_CHK(((nr = DB_GLOBAL(j_read) != NULL ?
++		    DB_GLOBAL(j_read)(fhp->fd, taddr, len - offset) :
++		    read(fhp->fd,
+ 		    CHAR_STAR_CAST taddr, len - offset)) < 0 ? 1 : 0), ret);
+ 		if (nr == 0 || ret != 0)
+ 			break;
+-- 
+2.53.0
+
